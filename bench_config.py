@@ -39,8 +39,8 @@ PROFILES = {
     "qwen3.8-27b-ninfer": {
         "display_name": "qwen3.8-27b",
         "proc_match": "ninfer-serve",
-        "model_id": "qwen3.8-27b",
-        "openai_model": "qwen3.8-27b",
+        "model_id": "local-llm",
+        "openai_model": "local-llm",
         "log_file": "/home/loomz/.llama.cpp/logs/Qwen3.8-27B-NVFP4-ninfer.log",
     },
     # MoE 混合专家 (A3B), thinking 模型 (无 --reasoning-effort flag)
@@ -54,7 +54,7 @@ PROFILES = {
 }
 
 # 当前激活的 profile —— 切换模型改这里; 支持列表 (依次测试, 间隔 PAUSE_SECONDS)
-ACTIVE = ["qwen3.8-27b-ninfer","qwen3.8-27b-nvfp4","qwen3.8-27b-ud"]
+ACTIVE = ["qwen3.8-27b-ninfer"]
 
 # 多个 profile 之间停顿的秒数 (测完一个, 等这么久再测下一个)
 PAUSE_SECONDS = 60
