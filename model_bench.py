@@ -19,6 +19,7 @@ Qwen Code Ability & Efficiency Benchmark + reasoning_effort 性能测试
 报告顶部原样记录当前 llama-server 中该 profile 的配置 (进程 cmdline + /props)。
 """
 
+import ast
 import os
 import re
 import time
@@ -60,7 +61,11 @@ OUTPUT_DIR = Path(__file__).parent / "results"
 # 默认 medium; 需更高推理深度时显式 --effort xhigh (xhigh thinking 可达数千 token,
 # max_tokens 需留足余量给代码, 否则硬任务代码被截断)
 BENCH_EFFORT = "medium"
-BENCH_MAX_TOKENS = 16384
+BENCH_MAX_TOKENS = 32768
+
+# 存进 JSON 的代码正文长度上限。3000 字符只够 ~60 行, hard 任务的代码常有 400+ 行,
+# 失败时根本看不到出错的那段; 调到 20000 便于事后排查 (报告里的样例仍只截 2000)。
+CONTENT_STORE = 20000
 
 # ---------------------------------------------------------------------------
 # qwen3.8 llama-server 配置发现 & reasoning_effort 测试
@@ -74,7 +79,7 @@ EFFORT_TASK_NAMES = ["Fibonacci Memoization", "LRU Cache", "SQL Parser"]
 EFFORT_NUM_RUNS = 2
 # xhigh 档 thinking 实测可达 ~8000 token (SQL 任务单次推理 4000+ 词), 需足够余量给代码,
 # 否则代码被截断/未产出 (模型到 EOS 会停, 不会真生成到上限; 16384 覆盖 thinking+代码)
-EFFORT_MAX_TOKENS = 16384
+EFFORT_MAX_TOKENS = 32768
 
 # ---------------------------------------------------------------------------
 TASKS = [
@@ -97,7 +102,7 @@ TASKS = [
 
             只输出代码。
         """),
-        "verify": True,
+        "check": "strict",
     },
     {
         "name": "LRU Cache",
@@ -111,7 +116,7 @@ TASKS = [
 
             只输出代码。
         """),
-        "verify": True,
+        "check": "strict",
     },
     {
         "name": "Async Task Queue",
@@ -126,7 +131,9 @@ TASKS = [
 
             只输出代码。
         """),
-        "verify": False,
+        # 纯 stdlib, 题目要求"可运行示例": 直接跑一遍, 不报错即通过 (无自带测试可判)
+        "check": "smoke",
+        "timeout": 10,
     },
     {
         "name": "SQL Parser",
@@ -138,7 +145,7 @@ TASKS = [
 
             只输出代码。
         """),
-        "verify": True,
+        "check": "strict",
     },
     {
         "name": "HTTP Downloader",
@@ -152,7 +159,14 @@ TASKS = [
 
             只输出代码。
         """),
-        "verify": False,
+        # 注意: 题目未限定依赖, 但本机没装 aiohttp —— 只 import aiohttp 的实现会因缺依赖
+        # 失败, 那属于环境问题而非模型问题, 由 env_issue 单独剔除 (不计入通过率分母)。
+        # 另外部分实现会真发外网请求 (httpbin.org / example.com / python.org), 实测同一份
+        # 代码耗时 6.9s / 8.7s / >10s 波动, 判决受外网抖动影响 —— 超时放宽到 45s 只是
+        # 降低误判概率, 并不能让它变成可复现指标。要稳定就得改题目: 只用 stdlib urllib
+        # + 起本地 http.server 自测。
+        "check": "smoke",
+        "timeout": 45,
     },
 ]
 
@@ -178,9 +192,13 @@ class Result:
     total_tokens: int = 0
     prompt_tps: float = 0.0
     predict_tps: float = 0.0
-    verify: bool = False
+    finish_reason: str = ""   # "length"=被 max_tokens 截断, "stop"=正常结束
+    check: str = ""           # "strict"=跑自带测试 / "smoke"=只要求跑通 / ""=不验证
     code_pass: bool = False
     code_detail: str = ""
+    tests_ran: int = 0        # 自带测试总数 (unittest 输出里解析), 0=未知/非 unittest
+    tests_failed: int = 0     # 其中 failures+errors
+    env_issue: str = ""       # 非空=环境问题 (如缺第三方依赖), 不计入通过率分母
     error: str = ""
     # reasoning_effort 测试专用
     effort: str = ""
@@ -190,34 +208,195 @@ class Result:
 
 
 def extract_code(text: str) -> str:
+    """抽取代码块。
+
+    围栏未闭合 (生成被截断, 或模型漏写结尾 ```) 时也要剥掉开头的 ```python 取到
+    文本结尾 —— 否则整段 markdown 被当 Python 执行, 必然在第 1 行 SyntaxError,
+    把"截断/漏围栏"伪装成"语法错误"。是否真被截断看 finish_reason=="length"。
+    """
     s = text.find("```python")
     if s != -1:
         s += len("```python")
         e = text.rfind("```", s)
-        if e != -1:
-            return text[s:e].strip()
+        return text[s:e if e != -1 else len(text)].strip()
     s = text.find("```")
     if s != -1:
         e = text.rfind("```", s + 3)
-        if e != -1:
-            return text[s + 3:e].strip()
+        return text[s + 3:e if e != -1 else len(text)].strip()
     return text
 
 
-def verify_code(code: str) -> tuple:
+def _failure_detail(text: str, limit: int = 600) -> str:
+    """从 traceback / unittest 输出里挑出失败原因, 并把它放在最前面。
+
+    unittest 先打印每个用例的进度、最后才打印 FAIL:/ERROR: 段落, 所以不能从头截
+    (会把真正的原因切掉); 这里定位到失败段的起点再截断。报告表格只取前 16 字符,
+    故失败原因必须前置。
+    """
+    if not text:
+        return "non-zero exit"
+    lines = text.splitlines()
+    start = 0
+    for i, ln in enumerate(lines):
+        if (ln.startswith(("FAIL:", "ERROR:"))
+                or ln.startswith("Traceback (most recent call last):")):
+            start = i
+            break
+    detail = "\n".join(lines[start:]).strip() or text.strip()
+    if len(detail) > limit:
+        detail = "…" + detail[-limit:]
+    return detail
+
+
+def _parse_unittest_stats(err: str) -> tuple:
+    """从 unittest 输出里取 (用例总数, 失败数)。
+
+    二值计分把 "22 个测试挂 1 个" 和 "整个崩了" 记成同一分, 区分不出模型差多少。
+    unittest 汇总行形如:
+        Ran 22 tests in 0.001s
+        FAILED (failures=1, errors=2)
+    解析不到 (模型用裸 assert 而非 unittest) 时返回 (0, 0), 调用方退回二值计分。
+    """
+    m = re.search(r"^Ran (\d+) tests? in ", err, re.MULTILINE)
+    if not m:
+        return 0, 0
+    ran = int(m.group(1))
+    f = re.search(r"^FAILED \(failures=(\d+), errors=(\d+)\)", err, re.MULTILINE)
+    if f:
+        return ran, int(f.group(1)) + int(f.group(2))
+    f2 = re.search(r"^FAILED \((.*)\)$", err, re.MULTILINE)
+    if f2:
+        return ran, sum(int(x) for x in re.findall(r"=(\d+)", f2.group(1)))
+    return ran, 0   # Ran N 但没有 FAILED 行 -> 全过
+
+
+def _missing_imports(code: str) -> list:
+    """列出代码 import 了但本机没有的第三方包。
+
+    靠扫 import 而不是解析报错文本: 模型常把 traceback 吞掉只 print 一句友好提示
+    (例如 raise ImportError("需要 aiohttp: pip install aiohttp")), 报错里根本没有
+    ModuleNotFoundError 可匹配。
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []   # 语法错本来就是模型的锅, 与依赖无关
+    std = set(sys.stdlib_module_names)
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.add(node.module.split(".")[0])
+    missing = []
+    for name in sorted(found - std):
+        try:
+            __import__(name)
+        except ImportError:
+            missing.append(name)
+    return missing
+
+
+_TRACEBACK_HEAD = "Traceback (most recent call last):"
+
+
+def verify_code(code: str, timeout: int = 10, check: str = "strict") -> tuple:
+    """执行代码, 返回 (是否通过, 详情, 用例总数, 失败数, 环境问题)。
+
+    strict 任务: 代码自带测试, **退出码为 0** 才算通过; 额外解析 unittest 汇总行
+                给出部分分 (用例总数/失败数)。
+    smoke  任务: 没有自带测试可判, 判据是 **stderr 里有没有 Traceback**, 不看退出码。
+
+    smoke 为什么不能看退出码: 模型常写成 CLI 工具 (argparse 缺参数 -> usage + exit 2),
+    或演示脚本里故意放一个失败的 URL 来展示重试 (功能正常但 sys.exit(1))。这两种都
+    不是崩溃, 看退出码会误判。真正的崩溃 (SyntaxError / ImportError / 未捕获异常 /
+    裸 assert) 一定会留下 Traceback。
+    """
     try:
         r = subprocess.run(
+            # 不加 -I: 保持与历史跑批一致的解释器环境, 否则新旧结果不可比
             [sys.executable, "-c", code],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=timeout,
         )
-        if r.returncode == 0:
-            out = (r.stdout or r.stderr).strip()[:200]
-            return True, out or "OK"
-        return False, r.stderr.strip()[:200] or "non-zero exit"
     except subprocess.TimeoutExpired:
-        return False, "Timeout"
+        return False, f"Timeout (>{timeout}s)", 0, 0, ""
     except Exception as e:
-        return False, str(e)[:200]
+        return False, str(e)[:200], 0, 0, ""
+
+    out, err = (r.stdout or "").strip(), (r.stderr or "").strip()
+    missing = _missing_imports(code)
+
+    if check == "smoke":
+        if _TRACEBACK_HEAD in err:
+            if missing:
+                dep = f"缺依赖: {', '.join(missing)}"
+                return False, dep, 0, 0, dep
+            return False, _failure_detail(err), 0, 0, ""
+        # 没有 Traceback 即算跑通, 哪怕 exit code 非 0 (argparse usage / sys.exit(1))
+        return True, (out or err or "OK")[:200], 0, 0, ""
+
+    # 缺第三方依赖 -> 环境问题, 单独剔除, 不算模型失败
+    if missing and r.returncode != 0:
+        dep = f"缺依赖: {', '.join(missing)}"
+        return False, dep, 0, 0, dep
+
+    if r.returncode == 0:
+        ran, failed = _parse_unittest_stats(err)
+        return True, (out or err or "OK")[:200], ran, failed, ""
+    # 失败: 原因在 stderr (unittest 的 FAIL 段 / Python traceback);
+    # stderr 为空才回退到 stdout 尾部 (例如 print 出来的断言信息)
+    ran, failed = _parse_unittest_stats(err)
+    return False, _failure_detail(err or out), ran, failed, ""
+
+
+def _short_summary(detail: str, limit: int = 44) -> str:
+    """报告表格用的一行摘要。
+
+    code_detail 是完整的失败段落 (可能几百字符), 表格只放得下几十字符; 从头截会得到
+    "…---------------" 这种无意义片段。这里挑出最能说明问题的一行:
+    unittest 的第一个 FAIL:/ERROR: 用例名, 否则 traceback 的最后一行异常。
+    """
+    if not detail:
+        return ""
+    m = re.search(r"^(FAIL|ERROR): (\S+)", detail, re.MULTILINE)
+    if m:
+        return f"{m.group(1)}: {m.group(2)}"[:limit]
+    lines = [ln.strip() for ln in detail.splitlines() if ln.strip()]
+    # 首行常是被 _failure_detail 截剩的残片 ("…ne}] != [..."), 不能当摘要
+    if lines and lines[0].startswith("…"):
+        lines = lines[1:]
+    errs = [ln for ln in lines
+            if re.match(r"^[A-Za-z_][\w.]*(Error|Exception)\b", ln)]
+    if errs:
+        return errs[-1][:limit]
+    return lines[0][:limit] if lines else ""
+
+
+def _frac(rows: list) -> str:
+    """'4/9 (44%)' —— 空列表返回 'n/a'。"""
+    if not rows:
+        return "n/a"
+    n = sum(1 for r in rows if r.code_pass)
+    return f"{n}/{len(rows)} ({n / len(rows):.0%})"
+
+
+def _apply_check(tr: Result, text: str, timeout: int = 10) -> None:
+    """按任务的 check 级别执行模型代码, 把判决回填到 Result。"""
+    passed, detail, ran, failed, env = verify_code(
+        extract_code(text), timeout=timeout, check=tr.check or "strict")
+    tr.code_pass = passed
+    tr.code_detail = detail
+    tr.tests_ran = ran
+    tr.tests_failed = failed
+    tr.env_issue = env
+
+
+def _tag_for(tr: Result) -> str:
+    if not tr.check:
+        return "SKIP"
+    if tr.env_issue:
+        return "ENV"
+    return "PASS" if tr.code_pass else "FAIL"
 
 
 # 模型服务 (llama-server; ninfer profile 为 ninfer-serve) 配置发现/唤醒/记录
@@ -333,6 +512,7 @@ def call_model(model_id: str, prompt: str, effort: str = None,
 
     full_content = ""
     full_reasoning = ""
+    finish_reason = ""
     first_reasoning_ts = None
     first_content_ts = None
     t_start = time.monotonic()
@@ -362,6 +542,10 @@ def call_model(model_id: str, prompt: str, effort: str = None,
         choices = data.get("choices") or []
         if not choices:
             continue
+        # 收尾 chunk 带 finish_reason: "length"=撞 max_tokens 被截断, "stop"=正常结束
+        fr = choices[0].get("finish_reason")
+        if fr:
+            finish_reason = fr
         delta = choices[0].get("delta") or {}
         # thinking 模型: 先 reasoning_content (思考), 后 content (代码); 无思考时前者缺失
         rc = delta.get("reasoning_content")
@@ -401,6 +585,7 @@ def call_model(model_id: str, prompt: str, effort: str = None,
         "total_tokens": output_tokens,
         "prompt_tps": round(prompt_tps, 1),
         "predict_tps": round(predict_tps, 1),
+        "finish_reason": finish_reason,
     }
 
 
@@ -435,9 +620,9 @@ def run_bench(profile: dict, effort: str = BENCH_EFFORT,
                         diff=task["diff"],
                         model=dn,
                         run=idx,
-                        verify=task["verify"],
+                        check=task["check"] or "",
                         effort=effort,
-                        content_text=info["content_text"][:3000],
+                        content_text=info["content_text"][:CONTENT_STORE],
                         reasoning_text=info["reasoning_text"][:1000],
                         ttft_reasoning_s=info["ttft_reasoning_s"],
                         ttft_content_s=info["ttft_content_s"],
@@ -447,16 +632,15 @@ def run_bench(profile: dict, effort: str = BENCH_EFFORT,
                         total_tokens=info["total_tokens"],
                         prompt_tps=info["prompt_tps"],
                         predict_tps=info["predict_tps"],
+                        finish_reason=info["finish_reason"],
                     )
 
-                    if task["verify"]:
-                        code = extract_code(info["content_text"] or info["reasoning_text"])
-                        passed, detail = verify_code(code)
-                        tr.code_pass = passed
-                        tr.code_detail = detail
+                    if task["check"]:
+                        _apply_check(tr, info["content_text"] or info["reasoning_text"],
+                                     task.get("timeout", 10))
 
                     results.append(tr)
-                    tag = "PASS" if tr.code_pass else ("FAIL" if task["verify"] else "SKIP")
+                    tag = _tag_for(tr)
                     print(
                         f"{info['predict_tps']:.1f} tok/s  "
                         f"TTFT_r={info['ttft_reasoning_s']:.2f}s  "
@@ -518,8 +702,8 @@ def run_effort_bench(profile: dict) -> tuple:
                                       marker=marker, max_tokens=EFFORT_MAX_TOKENS)
                     tr = Result(
                         task=task["name"], diff=task["diff"], model=dn, run=idx,
-                        verify=task["verify"],
-                        content_text=info["content_text"][:3000],
+                        check=task["check"] or "",
+                        content_text=info["content_text"][:CONTENT_STORE],
                         reasoning_text=info["reasoning_text"][:1000],
                         ttft_reasoning_s=info["ttft_reasoning_s"],
                         ttft_content_s=info["ttft_content_s"],
@@ -529,14 +713,13 @@ def run_effort_bench(profile: dict) -> tuple:
                         total_tokens=info["total_tokens"],
                         prompt_tps=info["prompt_tps"],
                         predict_tps=info["predict_tps"],
+                        finish_reason=info["finish_reason"],
                         effort=effort,
                     )
-                    if task["verify"]:
+                    if task["check"]:
                         if (info["content_text"] or "").strip():
-                            code = extract_code(info["content_text"])
-                            passed, detail = verify_code(code)
-                            tr.code_pass = passed
-                            tr.code_detail = detail
+                            _apply_check(tr, info["content_text"],
+                                         task.get("timeout", 10))
                         else:
                             # xhigh 推理耗尽 token 预算, 未产出代码 (不拿 thinking 当代码执行)
                             tr.code_pass = False
@@ -544,7 +727,7 @@ def run_effort_bench(profile: dict) -> tuple:
                     results.append(tr)
                     log_items.append((marker, effort, size_before, tr))
                     think_s = max(0.0, info["ttft_content_s"] - info["ttft_reasoning_s"])
-                    tag = "PASS" if tr.code_pass else ("FAIL" if task["verify"] else "SKIP")
+                    tag = _tag_for(tr)
                     print(
                         f"think={info['reasoning_tokens']}w/{think_s:.1f}s  "
                         f"total={info['total_s']:.2f}s  "
@@ -554,7 +737,7 @@ def run_effort_bench(profile: dict) -> tuple:
                     print(f"ERROR: {e}")
                     results.append(Result(
                         task=task["name"], diff=task["diff"], model=dn, run=idx,
-                        verify=task["verify"], effort=effort, error=str(e),
+                        check=task["check"] or "", effort=effort, error=str(e),
                     ))
 
     print(f"\n  校验日志中的 reasoning_effort 渲染 (等待异步 flush, 最多 45s)...",
@@ -579,7 +762,11 @@ def gen_report(results: List[Result], cfg: dict, profile: dict,
     L.append("")
     L.append(config_header_md(cfg, profile))
     L.append("> \\* 速度为客户端估算: 生成速度=输出Tok/首Tok后耗时, Prompt速度=输入Tok/首Tok延迟; 总Tok 来自 API usage (精确)。")
-    L.append("> 推理词数/代码词数为按空格分词的估算值 (非精确token数); 通过率仅统计 verify=True 的任务。")
+    L.append("> 推理词数/代码词数为按空格分词的估算值 (非精确token数)。")
+    L.append("> 通过率分两类: **严格**=strict 任务 (代码自带测试必须全过, 看退出码), "
+             "**冒烟**=smoke 任务 (stderr 无 Traceback 即通过, **不看退出码** —— "
+             "CLI 缺参数和演示脚本故意留的失败用例都不是崩溃)。")
+    L.append("> 缺第三方依赖 (env_issue) 的运行单独剔除, 不计入任何通过率分母。")
     L.append("")
 
     for dn, mid in models:
@@ -600,8 +787,17 @@ def gen_report(results: List[Result], cfg: dict, profile: dict,
             "|---------|---------|-------|-------------|------|"
         )
         for r in mr:
-            detail = r.code_detail[:16] if r.code_detail else ""
-            ps = "Y" if r.code_pass else f"N({detail})" if r.verify else "-"
+            detail = _short_summary(r.code_detail)
+            if not r.check:
+                ps = "-"
+            elif r.env_issue:
+                ps = f"ENV({r.env_issue})"
+            elif r.code_pass:
+                ps = f"Y {r.tests_ran - r.tests_failed}/{r.tests_ran}" if r.tests_ran else "Y"
+            else:
+                ps = f"N({detail})"
+            if r.finish_reason == "length":
+                ps += " ⚠截断"
             L.append(
                 f"| {r.task} | {r.run + 1}"
                 f" | {r.ttft_reasoning_s:.2f}"
@@ -622,8 +818,12 @@ def gen_report(results: List[Result], cfg: dict, profile: dict,
         c_toks = [r.content_tokens for r in mr]
         tpss = [r.predict_tps for r in mr]
         p_tps = [r.prompt_tps for r in mr]
-        verify_runs = [r for r in mr if r.verify]
-        passed = sum(1 for r in verify_runs if r.code_pass)
+        scored = [r for r in mr if r.check and not r.env_issue]
+        strict = [r for r in scored if r.check == "strict"]
+        smoke = [r for r in scored if r.check == "smoke"]
+        env_n = sum(1 for r in mr if r.env_issue)
+        ran_all = sum(r.tests_ran for r in scored)
+        failed_all = sum(r.tests_failed for r in scored)
 
         L.append("")
         L.append(
@@ -634,7 +834,9 @@ def gen_report(results: List[Result], cfg: dict, profile: dict,
             f"代码词数(估)={statistics.mean(c_toks):.0f}, "
             f"服务端Tok/s={statistics.mean(tpss):.1f}, "
             f"PromptTok/s={statistics.mean(p_tps):.1f}, "
-            f"通过率={passed}/{len(verify_runs)} (仅verify任务)"
+            f"严格通过率={_frac(strict)}, 冒烟通过率={_frac(smoke)}"
+            + (f", 用例级 {ran_all - failed_all}/{ran_all}" if ran_all else "")
+            + (f", 另有 {env_n} 次因缺依赖剔除" if env_n else "")
         )
         L.append("")
 
@@ -656,7 +858,7 @@ def gen_report(results: List[Result], cfg: dict, profile: dict,
         ("ptps", "Prompt 速度 (tok/s)*"),
         ("r_tok", "推理词数(估)"),
         ("c_tok", "代码词数(估)"),
-        ("pass", "代码通过率(仅verify)"),
+        ("pass", "代码通过率(严格/自带测试)"),
     ]:
         vals = []
         for dn2, mid2 in models:
@@ -679,10 +881,8 @@ def gen_report(results: List[Result], cfg: dict, profile: dict,
             elif key == "c_tok":
                 vals.append(f"{statistics.mean(r.content_tokens for r in mr2):.0f}")
             elif key == "pass":
-                verify_runs2 = [r for r in mr2 if r.verify]
-                pass_count = sum(1 for r in verify_runs2 if r.code_pass)
-                p = pass_count / len(verify_runs2) if verify_runs2 else 0
-                vals.append(f"{p:.0%} ({pass_count}/{len(verify_runs2)})")
+                sc2 = [r for r in mr2 if r.check and not r.env_issue]
+                vals.append(_frac([r for r in sc2 if r.check == "strict"]))
         L.append(f"| {label} | " + " | ".join(vals) + " |")
 
     L.append("")
@@ -734,7 +934,8 @@ def gen_effort_report(results: List[Result], cfg: dict, profile: dict) -> str:
             continue
         think_s = max(0.0, r.ttft_content_s - r.ttft_reasoning_s)
         conf = "✅" if r.effort_confirmed else ("⚠️" if r.rendered_effort else "—")
-        ps = "Y" if r.code_pass else ("N" if r.verify else "-")
+        ps = ("-" if not r.check else
+              ("ENV" if r.env_issue else ("Y" if r.code_pass else "N")))
         L.append(
             f"| {r.task} | {r.effort} | {r.run + 1}"
             f" | {r.reasoning_tokens}"
@@ -920,9 +1121,17 @@ def main():
                 "total_tokens": r.total_tokens,
                 "prompt_tps": r.prompt_tps,
                 "predict_tps": r.predict_tps,
+                "finish_reason": r.finish_reason,
+                "check": r.check,
                 "code_pass": r.code_pass,
                 "code_detail": r.code_detail,
+                "tests_ran": r.tests_ran,
+                "tests_failed": r.tests_failed,
+                "env_issue": r.env_issue,
                 "error": r.error,
+                # 完整代码正文 (已在 Result 构造处按 CONTENT_STORE 截断), 供事后定位
+                # 出错行; content_preview 保留 500 字符便于快速扫读
+                "content_text": r.content_text,
                 "content_preview": r.content_text[:500],
                 "reasoning_preview": r.reasoning_text[:500],
                 "effort": r.effort,

@@ -27,21 +27,14 @@ PROFILES = {
         "openai_model": "qwen3.8-27b-ud",
         "log_file": "/home/loomz/.llama.cpp/logs/Qwen3.8-27B-UD-Q4_K_XL.log",
     },
-    # NVFP4 MTP-HIGH 量化
-    "qwen3.8-27b-nvfp4": {
-        "display_name": "qwen3.8-27b-nvfp4",
-        "proc_match": "Qwen3.8-27B-NVFP4-MTP-MID-HIGH.gguf",
-        "model_id": "qwen3.8-27b-nvfp4",
-        "openai_model": "qwen3.8-27b-nvfp4",
-        "log_file": "/home/loomz/.llama.cpp/logs/Qwen3.8-27B-NVFP4-MTP-MID-HIGH.log",
-    },
-    # ninfer 版本
+    # ninfer 版本 (llama-swap 2026-12 精简后 key 已改名 local-qwen3.8-27b-ninfer,
+    # 原 local-llm 已不存在; 模型文件 qwen3.8-27b-lynn-nf4.ninfer, 日志名随模型文件名)
     "qwen3.8-27b-ninfer": {
         "display_name": "qwen3.8-27b",
         "proc_match": "ninfer-serve",
-        "model_id": "local-llm",
-        "openai_model": "local-llm",
-        "log_file": "/home/loomz/.llama.cpp/logs/Qwen3.8-27B-NVFP4-ninfer.log",
+        "model_id": "local-qwen3.8-27b",
+        "openai_model": "local-qwen3.8-27b",
+        "log_file": "/home/loomz/.llama.cpp/logs/qwen3.8-27b-lynn-nf4.ninfer.log",
     },
     # MoE 混合专家 (A3B), thinking 模型 (无 --reasoning-effort flag)
     "qwen3.6-35b-a3b": {
@@ -50,6 +43,13 @@ PROFILES = {
         "model_id": "qwen3.6-35b",
         "openai_model": "qwen3.6-35b",
         "log_file": "/home/loomz/.llama.cpp/logs/Qwen3.6-35B-A3B-UD-Q4_K_M.log",
+    },
+    "qwen4-35b-a3b": {
+        "display_name": "qwen4-35b-a3b",
+        "proc_match": "basalt",
+        "model_id": "local-llm",
+        "openai_model": "local-llm",
+        "log_file": "/home/loomz/.llama.cpp/logs/Qwen4-35B-A3B-basalt.log",
     },
 }
 
